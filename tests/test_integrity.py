@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -22,6 +23,32 @@ class IntegrityTests(unittest.TestCase):
     def test_inventory_rejects_symlinks(self):
         (self.run/'package/link').symlink_to(self.run/'input')
         with self.assertRaises(ValueError):core.inventory(self.run/'package')
+    def test_bounded_copy_keeps_source_and_existing_destination(self):
+        source=self.root/'source'
+        core.write(source,b'payload'.decode())
+        target=self.root/'destination'
+        core.write(target,'existing')
+        with self.assertRaises(FileExistsError):
+            core.copy_file(source,target)
+        self.assertEqual(target.read_text(),'existing')
+        with self.assertRaisesRegex(ValueError,'byte limit'):
+            core.read_bytes(source,4)
+        self.assertEqual(core.digest(source), core.copy_file(source,self.root/'copy'))
+
+    def test_inventory_rejects_special_files_and_limits_entries(self):
+        pipe=self.run/'package/pipe'
+        os.mkfifo(pipe)
+        with self.assertRaisesRegex(ValueError,'special file'):
+            core.inventory(self.run/'package')
+        with self.assertRaisesRegex(ValueError,'regular'):
+            core.read_bytes(pipe,1024)
+        pipe.unlink()
+        (self.run/'package/empty').mkdir()
+        with patch.object(core,'MAX_TREE_ENTRIES',1), self.assertRaisesRegex(ValueError,'entry limit'):
+            core.inventory(self.run/'package')
+        with self.assertRaisesRegex(ValueError,'overlaps'):
+            core.copy_tree(self.run/'package',self.run/'package/nested-copy')
+
     def test_approval_requires_exact_hash_and_video_acknowledgment(self):
         h=core.seal(self.run)
         with self.assertRaises(ValueError):core.approve(self.run,'0'*64,'test reviewer',True)

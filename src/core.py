@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
+from contextlib import contextmanager
 import tempfile
 from datetime import datetime, timezone
 
@@ -17,9 +19,46 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def read(path):
-    return json.loads(Path(path).read_text())
+MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MAX_ARTIFACT_FILES = 12_000
+MAX_TREE_ENTRIES = 24_000
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
+
+def file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def regular_file(path, maximum=MAX_ARTIFACT_BYTES, parent_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Expected regular file')
+        if info.st_size > maximum:
+            raise ValueError('File exceeds byte limit')
+        yield source, info
+
+
+def check_file_stamp(source, info, path, parent_fd=None):
+    if (file_stamp(os.fstat(source.fileno())) != file_stamp(info) or
+            file_stamp(os.stat(path, dir_fd=parent_fd, follow_symlinks=False)) != file_stamp(info)):
+        raise ValueError('File changed during inspection')
+
+
+def read_bytes(path, maximum):
+    with regular_file(path, maximum) as (source, info):
+        contents = source.read(maximum + 1)
+        if len(contents) > maximum:
+            raise ValueError('File exceeds byte limit')
+        check_file_stamp(source, info, path)
+    return contents
+
+
+def read(path, maximum=MAX_JSON_BYTES):
+    return json.loads(read_bytes(path, maximum).decode('utf-8'))
 
 def write(path, value):
     path = Path(path)
@@ -35,20 +74,37 @@ def write(path, value):
     return path
 
 
-def digest(path):
+def hash_stream(source, size, destination=None):
     h = hashlib.sha256()
-    with Path(path).open('rb') as source:
-        for chunk in iter(lambda: source.read(1024*1024), b''):
-            h.update(chunk)
+    remaining = size
+    while remaining:
+        chunk = source.read(min(1024 * 1024, remaining))
+        if not chunk:
+            raise ValueError('File was truncated during inspection')
+        remaining -= len(chunk)
+        h.update(chunk)
+        if destination is not None:
+            destination.write(chunk)
+    if source.read(1):
+        raise ValueError('File grew during inspection')
     return h.hexdigest()
 
+
+def digest(path):
+    with regular_file(path) as (source, info):
+        checksum = hash_stream(source, info.st_size)
+        check_file_stamp(source, info, path)
+    return checksum
 
 def identity(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def confined(root, relative):
-    root = Path(root).resolve()
+    root = Path(root)
+    if root.is_symlink():
+        raise ValueError('Symlink artifact root')
+    root = root.resolve()
     if not isinstance(relative, str) or not relative or '\\' in relative or '\x00' in relative:
         raise ValueError('Invalid relative path')
     parts = Path(relative)
@@ -59,33 +115,64 @@ def confined(root, relative):
         p = p / part
         if p.is_symlink():
             raise ValueError('Symlinks are not accepted')
-    if p.resolve() == root or not p.resolve().is_relative_to(root):
+    resolved = p.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
         raise ValueError('Path escapes artifact root')
     return p
 
 
-def inventory(root, exclude=()):
+def inventory(root, exclude=(), *, destination=None):
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise ValueError('Expected plain artifact directory')
+    skip = set(exclude)
     result = {}
-    total = 0
-    for p in sorted(root.rglob('*')):
-        rel = p.relative_to(root).as_posix()
-        if p.is_symlink():
-            raise ValueError('Artifact tree contains a symlink')
-        if p.is_dir():
-            continue
-        if not p.is_file():
-            raise ValueError('Artifact tree contains a special file')
-        if rel in exclude:
-            continue
-        total += p.stat().st_size
-        if total > 512*1024*1024 or len(result) >= 12000:
-            raise ValueError('Artifact inventory exceeds limits')
-        result[rel] = digest(p)
-    return result
+    total_bytes = 0
+    entry_count = 0
 
+    def walk(directory_fd, prefix, depth):
+        nonlocal entry_count, total_bytes
+        if depth > 128:
+            raise ValueError('Artifact directory nesting exceeds limit')
+        with os.scandir(directory_fd) as entries:
+            for entry in entries:
+                entry_count += 1
+                if entry_count > MAX_TREE_ENTRIES:
+                    raise ValueError('Artifact directory exceeds entry limit')
+                relative = prefix + entry.name
+                if entry.is_symlink():
+                    raise ValueError('Artifact tree contains a symlink')
+                if entry.is_dir(follow_symlinks=False):
+                    child = os.open(entry.name, DIRECTORY_FLAGS, dir_fd=directory_fd)
+                    try:
+                        if destination is not None:
+                            (destination / relative).mkdir()
+                        walk(child, relative + '/', depth + 1)
+                    finally:
+                        os.close(child)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    raise ValueError('Artifact tree contains a special file')
+                if relative in skip:
+                    continue
+                if len(result) >= MAX_ARTIFACT_FILES:
+                    raise ValueError('Artifact inventory exceeds file limit')
+                with regular_file(entry.name, MAX_ARTIFACT_BYTES - total_bytes, directory_fd) as (source, info):
+                    total_bytes += info.st_size
+                    if destination is None:
+                        checksum = hash_stream(source, info.st_size)
+                    else:
+                        with (destination / relative).open('xb') as copied:
+                            checksum = hash_stream(source, info.st_size, copied)
+                    check_file_stamp(source, info, entry.name, directory_fd)
+                    result[relative] = checksum
+
+    directory = os.open(root, DIRECTORY_FLAGS)
+    try:
+        walk(directory, '', 0)
+    finally:
+        os.close(directory)
+    return dict(sorted(result.items(), key=lambda item: Path(item[0])))
 
 def check_inventory(root, expected, exclude=()):
     actual = inventory(root, exclude)
@@ -95,18 +182,37 @@ def check_inventory(root, expected, exclude=()):
     return actual
 
 
-def copy_tree(source, target):
-    inventory(source)
-    if Path(target).exists():
-        raise ValueError('Refusing to replace an existing artifact tree')
-    shutil.copytree(source, target)
+def copy_file(source_path, target, maximum=MAX_ARTIFACT_BYTES):
+    target = Path(target)
+    created = False
+    try:
+        with regular_file(source_path, maximum) as (source, info):
+            with target.open('xb') as copied:
+                created = True
+                checksum = hash_stream(source, info.st_size, copied)
+            check_file_stamp(source, info, source_path)
+        return checksum
+    except BaseException:
+        if created:
+            target.unlink(missing_ok=True)
+        raise
 
+
+def copy_tree(source, target):
+    source = Path(source)
+    target = Path(target)
+    if target.resolve().is_relative_to(source.resolve()):
+        raise ValueError('Artifact destination overlaps its source')
+    target.mkdir(parents=True)
+    try:
+        return inventory(source, destination=target)
+    except BaseException:
+        shutil.rmtree(target)
+        raise
 
 def validate_brief(path):
     path = Path(path).resolve()
-    if path.stat().st_size > 64000:
-        raise ValueError('Brief exceeds 64 KB')
-    brief = read(path)
+    brief = read(path, 64_000)
     required = {'schema', 'title', 'audience', 'objective', 'voice', 'constraints', 'sources', 'evidence', 'video'}
     if set(brief) - {'visuals'} != required or brief['schema'] != 'kujo.product-launch.brief/v1':
         raise ValueError('Use the documented launch brief schema')
@@ -127,7 +233,7 @@ def validate_brief(path):
             raise ValueError('Invalid or duplicate source')
         seen.add(s['id'])
         p = confined(path.parent, s['path'])
-        if not p.is_file() or p.stat().st_size > 100000 or not p.read_text().strip():
+        if not read_bytes(p, 100_000).decode('utf-8').strip():
             raise ValueError('Sources must be nonempty UTF-8 files under 100 KB')
         url = urlsplit(s['url'])
         if url.scheme != 'https' or not url.hostname or url.username or url.password:
@@ -154,7 +260,7 @@ def validate_brief(path):
             raise ValueError('Duplicate or reserved visual ID')
         visual_ids.add(visual['id'])
         p = confined(path.parent, visual['path'])
-        if p.suffix.lower() not in ['.png', '.jpg', '.jpeg'] or p.stat().st_size > 5000000:
+        if p.suffix.lower() not in ['.png', '.jpg', '.jpeg'] or not p.is_file() or p.stat().st_size > 5_000_000:
             raise ValueError('Use a local PNG/JPEG under 5 MB')
         if not all(isinstance(visual[k], str) and visual[k].strip() for k in ['url', 'description', 'rights']):
             raise ValueError('Visual source, description and rights are required')

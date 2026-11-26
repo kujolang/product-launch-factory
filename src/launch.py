@@ -18,7 +18,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 from core import ROOT, RUNTIME, RUNS, FACTORIES, now, read, write, digest, identity
-from core import confined, inventory, check_inventory, copy_tree, validate_brief, seal, verify, approve
+from core import confined, inventory, check_inventory, copy_file, copy_tree, validate_brief, seal, verify, approve
 
 STAGES = ['source', 'editorial', 'website', 'video', 'package']
 NAMES = {'source': 'Source evidence', 'editorial': 'Publishing House',
@@ -103,24 +103,33 @@ def initialize(brief_path):
     brief = validate_brief(path)
     rid = time.strftime('%Y%m%d-%H%M%S', time.gmtime())+'-'+uuid.uuid4().hex[:8]
     run = run_path(rid)
+    run.mkdir(parents=True, mode=0o700)
+    try:
+        return capture_run(run, path, brief)
+    except BaseException:
+        shutil.rmtree(run)
+        raise
+
+
+def capture_run(run, path, brief):
     (run/'input/sources').mkdir(parents=True)
     frozen = {**brief, 'sources': [], 'visuals': []}
     for source in brief['sources']:
         target = 'sources/'+source['id']+'.txt'
-        shutil.copyfile(confined(path.parent, source['path']), run/'input'/target)
+        copy_file(confined(path.parent, source['path']), run/'input'/target, 100_000)
         frozen['sources'].append({**source, 'path': target})
     for visual in brief.get('visuals', []):
         src = confined(path.parent, visual['path'])
         target = 'visuals/'+visual['id']+src.suffix.lower()
         (run/'input/visuals').mkdir(exist_ok=True)
-        shutil.copyfile(src, run/'input'/target)
-        frozen['visuals'].append({**visual, 'path': target, 'sha256': digest(src)})
+        checksum = copy_file(src, run/'input'/target, 5_000_000)
+        frozen['visuals'].append({**visual, 'path': target, 'sha256': checksum})
     copy_tree(confined(path.parent, brief['evidence']['path']), run/'input/evidence')
     frozen['evidence'] = {**brief['evidence'], 'path': 'evidence'}
     write(run/'input/brief.json', frozen)
     write(run/'input/factories.json', read(ROOT/'sources.lock.json'))
     write(run/'input-seal.json', inventory(run/'input'))
-    state = {'schema': 'kujo.product-launch.run/v1', 'id': rid, 'title': brief['title'],
+    state = {'schema': 'kujo.product-launch.run/v1', 'id': run.name, 'title': brief['title'],
              'status': 'ready', 'startedAt': now(), 'stage': 'source', 'stages': [],
              'mode': 'live', 'deploymentAuthorized': False}
     write(run/'state.json', state)
