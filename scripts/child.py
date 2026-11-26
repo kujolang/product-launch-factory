@@ -2,6 +2,7 @@
 """Invoke the pinned factories through their real Python entry points."""
 import importlib.util
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -19,7 +20,13 @@ factory.RUNS.mkdir(exist_ok=True)
 if request['kind'] == 'publishing':
     marker = workspace/'child.json'
     if marker.exists():
-        state = Path(json.loads(marker.read_text())['path'])
+        previous = json.loads(marker.read_text())
+        child_id = previous.get('id')
+        if not isinstance(child_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', child_id):
+            raise ValueError('Invalid cached publishing run identifier')
+        state = factory.RUNS / child_id
+        if state.is_symlink() or not state.is_dir() or Path(previous['path']).resolve() != state.resolve():
+            raise ValueError('Cached publishing run is outside its child workspace')
         house = factory.load_operator().House(state, factory.DEPS)
         item = factory.read(state/'items/campaign.json')
         if item['status'] == 'blocked':

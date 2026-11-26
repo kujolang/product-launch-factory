@@ -25,7 +25,7 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaises(ValueError):core.inventory(self.run/'package')
     def test_bounded_copy_keeps_source_and_existing_destination(self):
         source=self.root/'source'
-        core.write(source,b'payload'.decode())
+        core.write(source,'payload')
         target=self.root/'destination'
         core.write(target,'existing')
         with self.assertRaises(FileExistsError):
@@ -95,6 +95,28 @@ class IntegrityTests(unittest.TestCase):
             result=launch.advance(self.run)
             self.assertIn('Artifact drift',result['error'])
             self.assertEqual(calls,['source'])
+    def test_child_receipts_are_confined_to_their_workspaces(self):
+        work=self.run/'work'
+        child=work/'child-runs/child-01'
+        child.mkdir(parents=True)
+        receipt={'childRun':'child-01','path':str(child)}
+        self.assertEqual(launch.child_run_root(work,receipt),child.resolve())
+        with self.assertRaisesRegex(ValueError,'different workspace'):
+            launch.child_run_root(work,{**receipt,'path':str(self.root)})
+        export=work/'export'
+        video=core.write(export/'launch.mp4','fixture')
+        checksum=core.digest(video)
+        receipt={'childRunId':'video-01','candidateSha256':checksum,'exportRoot':str(export)}
+        core.write(export/'manifest.json',{'schema':'kujo.product-launch.video-export/v1',
+                    'childRunId':'video-01','candidateSha256':checksum,
+                    'files':[{'path':'launch.mp4','sha256':checksum}]})
+        self.assertEqual(launch.video_export_root(work,receipt)[0],export.resolve())
+        with self.assertRaisesRegex(ValueError,'different workspace'):
+            launch.video_export_root(work,{**receipt,'exportRoot':str(self.root)})
+        core.write(export/'launch.mp4','changed fixture')
+        with self.assertRaisesRegex(ValueError,'Artifact drift'):
+            launch.video_export_root(work,receipt)
+
     def test_changed_factory_pins_block_before_child_or_credentials(self):
         core.write(self.run/'input/factories.json',{'repositories':{}})
         core.write(self.run/'input-seal.json',core.inventory(self.run/'input'))

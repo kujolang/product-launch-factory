@@ -162,8 +162,40 @@ def source_stage(run, out, lock_fd):
                   'counts': state['counts'], 'newSoftwareBuild': False}
     write(out/'verification.json', result)
     for source in brief['sources']:
-        shutil.copyfile(run/'input'/source['path'], out/(source['id']+'.txt'))
+        copy_file(confined(run/'input', source['path']), out/(source['id']+'.txt'), 100_000)
     return result
+
+
+def child_run_root(workspace, receipt):
+    child_id = receipt.get('childRun')
+    if not isinstance(child_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', child_id):
+        raise ValueError('Invalid child run identifier')
+    expected = confined(workspace, 'child-runs/'+child_id)
+    if Path(receipt['path']).resolve() != expected or not expected.is_dir():
+        raise ValueError('Child run receipt names a different workspace')
+    return expected
+
+
+def video_export_root(workspace, receipt):
+    expected = confined(workspace, 'export')
+    if Path(receipt['exportRoot']).resolve() != expected or not expected.is_dir():
+        raise ValueError('Video export receipt names a different workspace')
+    manifest = read(expected/'manifest.json')
+    if (manifest.get('schema') != 'kujo.product-launch.video-export/v1' or
+            manifest.get('childRunId') != receipt.get('childRunId') or
+            manifest.get('candidateSha256') != receipt.get('candidateSha256') or
+            not isinstance(manifest.get('files'), list)):
+        raise ValueError('Invalid public video manifest')
+    inventory_map = {}
+    for entry in manifest['files']:
+        path, checksum = entry['path'], entry['sha256']
+        if path in inventory_map:
+            raise ValueError('Duplicate video artifact receipt')
+        inventory_map[path] = checksum
+    if inventory_map.get('launch.mp4') != receipt.get('candidateSha256'):
+        raise ValueError('Video receipt lacks the verified launch video')
+    check_inventory(expected, inventory_map, ['manifest.json'])
+    return expected, inventory_map
 
 
 def editorial_stage(run, out, lock_fd):
@@ -183,8 +215,9 @@ def editorial_stage(run, out, lock_fd):
                     'workspace': str(work), 'brief': str(work/'brief.json')})
     command(run, 'publishing-house', [sys.executable, ROOT/'scripts/child.py', request], lock_fd=lock_fd)
     result = read(work/'result.json')
-    child = Path(result['path'])
-    copy_tree(child, out/'campaign')
+    child = child_run_root(work, result)
+    for name in ('output', 'phases', 'proposals'):
+        copy_tree(confined(child, name), out/'campaign'/name)
     write(out/'child.json', result)
     return result
 
@@ -199,7 +232,7 @@ def landing(run, target):
         visual = brief['visuals'][0]
         src = run/'input'/visual['path']
         name = 'product'+src.suffix
-        shutil.copyfile(src, target/name)
+        copy_file(src, target/name, 5_000_000)
         image = '<img class="product" src="'+name+'" alt="'+html.escape(visual['description'], quote=True)+'">'
     body = ''.join('<p>'+html.escape(block['text'])+'</p>' for block in doc['blocks'])
     title = html.escape(doc['title'])
@@ -222,7 +255,9 @@ def website_stage(run, out, lock_fd):
                     'workspace': str(work), 'brief': str(work/'brief.json')})
     command(run, 'webops', [sys.executable, ROOT/'scripts/child.py', request], lock_fd=lock_fd)
     result = read(work/'result.json')
-    copy_tree(Path(result['path']), out/'inspection')
+    child = child_run_root(work, result)
+    for name in ('candidate', 'evidence'):
+        copy_tree(confined(child, name), out/'inspection'/name)
     write(out/'child.json', result)
     return result
 
@@ -248,8 +283,11 @@ def video_stage(run, out, lock_fd):
     result = read(work/'result.json')
     # The adapter exports a public artifact tree separate from its private job
     # checkout and credential home. Never recursively copy a whole worker tree.
-    export = Path(result['exportRoot'])
-    copy_tree(export, out/'production')
+    export, expected = video_export_root(work, result)
+    copied = copy_tree(export, out/'production')
+    copied.pop('manifest.json')
+    if copied != expected:
+        raise ValueError('Public video changed while copying the handoff')
     write(out/'child.json', result)
     return result
 
