@@ -53,16 +53,33 @@ class IntegrityTests(unittest.TestCase):
         calls=[]
         def source(run,out,fd):calls.append('source');core.write(out/'proof.json',{'ok':True});return {'ok':True}
         def blocked(*args):raise ValueError('intentional child failure')
-        core.write(self.run/'input/factories.json',{'repositories':{}})
+        core.write(self.run/'input/factories.json',core.read(launch.ROOT/'sources.lock.json'))
         core.write(self.run/'input-seal.json',core.inventory(self.run/'input'))
         with patch.object(launch,'doctor',return_value={'ok':True}),patch.object(launch,'authenticate_children'),patch.object(launch,'source_stage',source),patch.object(launch,'editorial_stage',blocked):
             self.assertEqual(launch.advance(self.run)['status'],'blocked')
             self.assertEqual(launch.advance(self.run)['status'],'blocked')
             self.assertEqual(calls,['source'])
+            handoff=self.run/'handoffs/source.json'
+            original=core.read(handoff)
+            core.write(handoff,{**original,'outputHash':'0'*64})
+            self.assertIn('Invalid handoff identity',launch.advance(self.run)['error'])
+            core.write(handoff,original)
             core.write(self.run/'stages/source/proof.json',{'ok':False})
             result=launch.advance(self.run)
             self.assertIn('Artifact drift',result['error'])
             self.assertEqual(calls,['source'])
+    def test_changed_factory_pins_block_before_child_or_credentials(self):
+        core.write(self.run/'input/factories.json',{'repositories':{}})
+        core.write(self.run/'input-seal.json',core.inventory(self.run/'input'))
+        core.write(self.run/'state.json',{'id':'test-run','mode':'live','stages':[],'stage':'source'})
+        with patch.object(launch,'doctor') as doctor, patch.object(launch,'authenticate_children') as auth:
+            state=launch.advance(self.run)
+            self.assertEqual(state['status'],'blocked')
+            self.assertIn('Pinned factory revisions changed',state['error'])
+            doctor.assert_not_called()
+            auth.assert_not_called()
+            self.assertFalse((self.run/'stages/source').exists())
+
     def test_export_and_recorded_import_preserve_integrity_without_approval(self):
         core.write(self.run/'state.json',{'id':'test-run','mode':'live','stages':[]})
         core.write(self.run/'events.jsonl','')

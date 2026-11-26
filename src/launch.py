@@ -65,9 +65,10 @@ def command(run, label, args, cwd=None, lock_fd=None, timeout=3600):
     return receipt
 
 
-def doctor():
+def doctor(repositories=None):
     checks = []
-    for name, pin in read(ROOT/'sources.lock.json')['repositories'].items():
+    repositories = read(ROOT/'sources.lock.json')['repositories'] if repositories is None else repositories
+    for name, pin in repositories.items():
         path = FACTORIES/name
         try:
             actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=path, text=True).strip()
@@ -282,23 +283,28 @@ def advance(run):
         state = read(run/'state.json')
         if state.get('mode') == 'recorded':
             raise ValueError('Recorded campaigns are read-only; start a new live run')
-        check_inventory(run/'input', read(run/'input-seal.json'))
-        if not doctor()['ok']:
-            raise ValueError('Dependency check failed; run npm run setup and doctor')
-        authenticate_children()
+        input_seal = read(run/'input-seal.json')
+        check_inventory(run/'input', input_seal)
+        repositories = read(run/'input/factories.json')['repositories']
+        dependencies_checked = False
+        provider_ready = False
         state['status'] = 'running'
         write(run/'state.json', state)
         stage_functions = [source_stage, editorial_stage, website_stage, video_stage, package_stage]
         try:
             for index, (name, operation) in enumerate(zip(STAGES, stage_functions)):
                 deps = {s: read(run/'handoffs'/f'{s}.json')['outputHash'] for s in STAGES[:index]}
-                signature = identity({'input': read(run/'input-seal.json'), 'dependencies': deps,
+                signature = identity({'input': input_seal, 'dependencies': deps,
                                       'narration': narration_fingerprint(run) if name in ['video', 'package'] else None})
                 handoff = run/'handoffs'/f'{name}.json'
                 output = run/'stages'/name
                 state['stage'] = name
                 if handoff.exists():
                     prior = read(handoff)
+                    if (prior.get('schema') != 'kujo.product-launch.handoff/v1' or
+                            prior.get('stage') != name or prior.get('factoryRevisions') != repositories or
+                            prior.get('outputHash') != identity(prior['files'])):
+                        raise ValueError('Invalid handoff identity for '+name)
                     if prior['inputHash'] != signature:
                         raise ValueError('Handoff input changed; start a new launch version')
                     check_inventory(output, prior['files'])
@@ -306,6 +312,15 @@ def advance(run):
                         verify(run)
                     event(run, name, 'reused', 'Exact prior handoff verified; no repeated provider calls')
                     continue
+                if not dependencies_checked:
+                    if read(ROOT/'sources.lock.json')['repositories'] != repositories:
+                        raise ValueError('Pinned factory revisions changed; start a new launch version')
+                    if not doctor(repositories)['ok']:
+                        raise ValueError('Dependency check failed; run npm run setup and doctor')
+                    dependencies_checked = True
+                if name in ('editorial', 'website', 'video') and not provider_ready:
+                    authenticate_children()
+                    provider_ready = True
                 attempt = run/'work'/name/'input-signature.json'
                 if attempt.exists() and read(attempt)['sha256'] != signature:
                     raise ValueError('Incomplete stage inputs changed; start a new launch version')
@@ -325,7 +340,7 @@ def advance(run):
                 receipt = {'schema': 'kujo.product-launch.handoff/v1', 'stage': name,
                            'next': STAGES[index+1] if index+1<len(STAGES) else 'human-review',
                            'inputHash': signature, 'outputHash': identity(files), 'files': files,
-                           'factoryRevisions': read(run/'input/factories.json')['repositories'],
+                           'factoryRevisions': repositories,
                            'result': result, 'finishedAt': now()}
                 write(handoff, receipt)
                 stage.update(status='completed', durationSeconds=round(time.monotonic()-started, 3), finishedAt=now())
