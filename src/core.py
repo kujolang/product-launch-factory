@@ -23,6 +23,7 @@ MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_ARTIFACT_FILES = 12_000
 MAX_TREE_ENTRIES = 24_000
+MAX_CACHED_DIGESTS = 24_000
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -121,7 +122,7 @@ def confined(root, relative):
     return p
 
 
-def inventory(root, exclude=(), *, destination=None):
+def inventory(root, exclude=(), *, destination=None, digest_cache=None):
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise ValueError('Expected plain artifact directory')
@@ -159,12 +160,20 @@ def inventory(root, exclude=(), *, destination=None):
                     raise ValueError('Artifact inventory exceeds file limit')
                 with regular_file(entry.name, MAX_ARTIFACT_BYTES - total_bytes, directory_fd) as (source, info):
                     total_bytes += info.st_size
+                    stamp = file_stamp(info)
                     if destination is None:
-                        checksum = hash_stream(source, info.st_size)
+                        checksum = digest_cache.get(stamp) if digest_cache is not None else None
+                        if checksum is None:
+                            checksum = hash_stream(source, info.st_size)
                     else:
                         with (destination / relative).open('xb') as copied:
                             checksum = hash_stream(source, info.st_size, copied)
                     check_file_stamp(source, info, entry.name, directory_fd)
+                    if digest_cache is not None:
+                        digest_cache[stamp] = checksum
+                        digest_cache.move_to_end(stamp)
+                        if len(digest_cache) > MAX_CACHED_DIGESTS:
+                            digest_cache.popitem(last=False)
                     result[relative] = checksum
 
     directory = os.open(root, DIRECTORY_FLAGS)
@@ -174,8 +183,8 @@ def inventory(root, exclude=(), *, destination=None):
         os.close(directory)
     return dict(sorted(result.items(), key=lambda item: Path(item[0])))
 
-def check_inventory(root, expected, exclude=()):
-    actual = inventory(root, exclude)
+def check_inventory(root, expected, exclude=(), *, digest_cache=None):
+    actual = inventory(root, exclude, digest_cache=digest_cache)
     if actual != expected:
         changed = sorted(k for k in set(actual) | set(expected) if actual.get(k) != expected.get(k))
         raise ValueError('Artifact drift: '+', '.join(changed[:8]))
@@ -269,9 +278,9 @@ def validate_brief(path):
     return brief
 
 
-def seal(run):
+def seal(run, *, package=None):
     run = Path(run)
-    package = run / 'package'
+    package = run/'package' if package is None else Path(package)
     files = inventory(package, ['manifest.json'])
     if not files:
         raise ValueError('Cannot seal an empty launch')
@@ -283,18 +292,25 @@ def seal(run):
     return digest(package/'manifest.json')
 
 
-def verify(run):
+def verify(run, *, digest_cache=None, package=None):
     run = Path(run)
-    m = read(run/'package/manifest.json')
+    package = run/'package' if package is None else Path(package)
+    encoded = read_bytes(package/'manifest.json', MAX_JSON_BYTES)
+    m = json.loads(encoded)
     expected_id = read(run/'state.json')['id'] if (run/'state.json').exists() else run.name
     if m.get('schema') != 'kujo.product-launch.package/v1' or m.get('run') != expected_id:
         raise ValueError('Invalid launch package identity')
-    check_inventory(run/'package', m['files'], ['manifest.json'])
-    if identity(inventory(run/'input')) != m['inputHash']:
+    check_inventory(package, m['files'], ['manifest.json'], digest_cache=digest_cache)
+    if identity(inventory(run/'input', digest_cache=digest_cache)) != m['inputHash']:
         raise ValueError('Captured inputs changed; approval is invalid')
-    checksum = digest(run/'package/manifest.json')
+    checksum = hashlib.sha256(encoded).hexdigest()
     approval = read(run/'approval.json') if (run/'approval.json').exists() else None
-    approved = bool(approval and approval.get('packageSha256') == checksum and approval.get('videoReviewed') is True)
+    approved = bool(isinstance(approval, dict) and
+                    approval.get('schema') == 'kujo.product-launch.approval/v1' and
+                    approval.get('scope') == 'local-launch-package-only' and
+                    isinstance(approval.get('reviewer'), str) and approval['reviewer'].strip() and
+                    approval.get('deploymentAuthorized') is False and
+                    approval.get('packageSha256') == checksum and approval.get('videoReviewed') is True)
     return {'ok': True, 'packageSha256': checksum, 'files': len(m['files']),
             'approvalValid': approved, 'deploymentAuthorized': False}
 

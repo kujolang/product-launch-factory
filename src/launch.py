@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Versioned, resumable handoffs between the existing Kujo factories."""
 import argparse
+from collections import OrderedDict
+from contextlib import contextmanager
 import fcntl
 import html
+import heapq
 import json
 import mimetypes
 import os
@@ -10,15 +13,16 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 import tempfile
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
-from core import ROOT, RUNTIME, RUNS, FACTORIES, now, read, write, digest, identity, regular_file
+from core import ROOT, RUNTIME, RUNS, FACTORIES, now, read, write, digest, identity, regular_file, read_bytes
 from core import confined, inventory, check_inventory, copy_file, copy_tree, validate_brief, seal, verify, approve
 
 STAGES = ['source', 'editorial', 'website', 'video', 'package']
@@ -47,8 +51,8 @@ def command(run, label, args, cwd=None, lock_fd=None, timeout=3600):
                     stdout=out, stderr=subprocess.STDOUT,
                     env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
                     pass_fds=(() if lock_fd is None else (lock_fd,)), start_new_session=True)
-        write(logs/(label+'-process.json'), {'pid': process.pid, 'startedAt': now(), 'command': [str(x) for x in args]})
         try:
+            write(logs/(label+'-process.json'), {'pid': process.pid, 'startedAt': now(), 'command': [str(x) for x in args]})
             code = process.wait(timeout=timeout)
         except BaseException:
             os.killpg(process.pid, signal.SIGTERM)
@@ -86,17 +90,28 @@ def doctor(repositories=None):
 
 
 def authenticate_children():
-    auth = RUNTIME/'provider/auth.json'
-    if not auth.is_file():
-        raise ValueError('Run npm run login before live campaigns')
+    auth = confined(RUNTIME, 'provider/auth.json')
+    try:
+        contents = read_bytes(auth, 1024 * 1024)
+    except FileNotFoundError:
+        raise ValueError('Run npm run login before live campaigns') from None
     for name in ['publishing-house-factory', 'webops-factory', 'videoops-factory']:
-        dest = FACTORIES/name/'.runtime/provider'
+        dest = confined(FACTORIES, name+'/.runtime/provider')
         dest.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = dest/'auth.json'
-        if not target.exists():
-            with target.open('xb') as out:
-                out.write(auth.read_bytes())
-            target.chmod(0o600)
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            with regular_file(target, 1024 * 1024) as (_, info):
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise ValueError('Child provider credentials require private user access')
+            continue
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(contents)
+        except BaseException:
+            target.unlink()
+            raise
 
 
 def initialize(brief_path):
@@ -180,6 +195,9 @@ def video_export_root(workspace, receipt):
     expected = confined(workspace, 'export')
     if Path(receipt['exportRoot']).resolve() != expected or not expected.is_dir():
         raise ValueError('Video export receipt names a different workspace')
+    checksum = receipt.get('candidateSha256')
+    if not isinstance(checksum, str) or not re.fullmatch(r'[a-f0-9]{64}', checksum):
+        raise ValueError('Invalid launch video checksum')
     manifest = read(expected/'manifest.json')
     if (manifest.get('schema') != 'kujo.product-launch.video-export/v1' or
             manifest.get('childRunId') != receipt.get('childRunId') or
@@ -294,22 +312,42 @@ def video_stage(run, out, lock_fd):
 
 def package_stage(run, out, lock_fd):
     package = run/'package'
-    if package.exists():
-        shutil.rmtree(package)
-    package.mkdir()
-    for name in ['article.md', 'newsletter.md', 'social.md', 'article.json', 'adaptations.json']:
-        shutil.copyfile(run/'stages/editorial/campaign/output'/name, package/name)
-    write(package/'evidence.json', read(run/'stages/editorial/campaign/phases/evidence-dossier.json')['result'])
-    copy_tree(run/'stages/website/inspection/candidate', package/'website')
-    copy_tree(run/'stages/video/production', package/'video')
-    copy_tree(run/'handoffs', package/'handoffs')
-    copy_tree(run/'input', package/'source-evidence')
-    copy_tree(run/'stages/website/inspection/evidence', package/'website-checks')
-    copy_tree(run/'stages/editorial/campaign/proposals', package/'editorial-proposals')
-    write(package/'README.md', '# Launch review package\n\nReview the article, newsletter, three social posts, website and video. Handoffs and source evidence identify the exact inputs. Video listening and human editorial review remain required. Nothing has been deployed.\n')
-    checksum = seal(run)
-    write(out/'receipt.json', {'packageSha256': checksum, 'status': 'approval_required'})
-    return verify(run)
+    history = confined(run, 'attempts/package-revisions')
+    with tempfile.TemporaryDirectory(prefix='.package-', dir=run) as scratch:
+        candidate = Path(scratch)/'package'
+        candidate.mkdir()
+        for name in ['article.md', 'newsletter.md', 'social.md', 'article.json', 'adaptations.json']:
+            copy_file(confined(run, 'stages/editorial/campaign/output/'+name), candidate/name)
+        write(candidate/'evidence.json', read(confined(run, 'stages/editorial/campaign/phases/evidence-dossier.json'))['result'])
+        for source, target in [
+            ('stages/website/inspection/candidate', 'website'),
+            ('stages/video/production', 'video'),
+            ('handoffs', 'handoffs'),
+            ('input', 'source-evidence'),
+            ('stages/website/inspection/evidence', 'website-checks'),
+            ('stages/editorial/campaign/proposals', 'editorial-proposals'),
+        ]:
+            copy_tree(confined(run, source), candidate/target)
+        write(candidate/'README.md', '# Launch review package\n\nReview the article, newsletter, three social posts, website and video. Handoffs and source evidence identify the exact inputs. Video listening and human editorial review remain required. Nothing has been deployed.\n')
+        checksum = seal(run, package=candidate)
+        proof = verify(run, package=candidate)
+        if proof['packageSha256'] != checksum:
+            raise ValueError('Candidate manifest changed before package publication')
+        write(out/'receipt.json', {'packageSha256': checksum, 'status': 'approval_required'})
+        previous = None
+        if package.is_symlink():
+            raise ValueError('Expected plain package directory')
+        if package.exists():
+            history.mkdir(parents=True, exist_ok=True)
+            previous = history / uuid.uuid4().hex
+            package.rename(previous)
+        try:
+            candidate.rename(package)
+        except BaseException:
+            if previous is not None:
+                previous.rename(package)
+            raise
+    return proof
 
 
 def narration_fingerprint(run):
@@ -321,13 +359,22 @@ def narration_fingerprint(run):
     return result
 
 
-def advance(run):
-    run = Path(run)
-    with (run/'runner.lock').open('a') as lock:
+@contextmanager
+def runner_lock(run):
+    fd = os.open(run/'runner.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'a') as lock:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Expected a regular launch lock')
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('This launch still has an active runner or child; do not start another') from None
+        yield lock
+
+
+def advance(run):
+    run = Path(run)
+    with runner_lock(run) as lock:
         state = read(run/'state.json')
         if state.get('mode') == 'recorded':
             raise ValueError('Recorded campaigns are read-only; start a new live run')
@@ -409,32 +456,82 @@ def advance(run):
         return state
 
 
-def statuses():
+def latest_directories(root, limit=60, *, pattern=r'[a-z0-9-]{1,90}'):
+    if root.is_symlink() or not root.is_dir():
+        return []
+    with os.scandir(root) as entries:
+        return heapq.nlargest(limit, (entry.name for entry in entries
+            if re.fullmatch(pattern, entry.name) and entry.is_dir(follow_symlinks=False)))
+
+
+def status_fields(item, fields):
+    result = {}
+    for key in fields:
+        value = item.get(key)
+        if isinstance(value, str):
+            result[key] = value[:240]
+        elif type(value) in (float, int):
+            result[key] = value
+    return result
+
+
+def child_statuses(run):
+    children = {}
+    for stage, root, fields in [
+        ('editorial', 'work/editorial/child-runs', ('status', 'phase_index', 'current_phase')),
+        ('website', 'work/website/child-runs', ('status', 'phase', 'stage')),
+        ('video', 'work/video/factory-job/.runtime/runs', ('status', 'phase', 'stage')),
+    ]:
+        try:
+            runs = confined(run, root)
+            if stage == 'editorial':
+                child = Path(read(confined(run, 'work/editorial/child.json'))['path'])
+                if child.parent != runs:
+                    continue
+                path = confined(runs, child.name+'/items/campaign.json')
+            else:
+                matches = latest_directories(runs, 1, pattern=r'[A-Za-z0-9_-]{1,180}')
+                if not matches:
+                    continue
+                path = confined(runs, matches[0]+'/state.json')
+            children[stage] = status_fields(read(path), fields)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+            continue
+    return children
+
+
+def statuses(*, digest_cache=None, public=False):
     records = []
-    for p in sorted(RUNS.glob('*/state.json'), reverse=True)[:60]:
-        state = read(p)
-        if (p.parent/'package/manifest.json').exists():
-            try:
-                proof = verify(p.parent)
-                state['status'] = 'approved_local' if proof['approvalValid'] else state['status']
-            except (ValueError, OSError, KeyError) as error:
+    for rid in latest_directories(RUNS):
+        run = RUNS/rid
+        try:
+            run = run_path(rid)
+            state = read(confined(run, 'state.json'))
+            # Older imported fixtures retain their original run mode and schema.
+            if (state['id'] != rid or not isinstance(state['status'], str) or
+                    not isinstance(state['stages'], list)):
+                continue
+            if confined(run, 'package/manifest.json').exists():
+                proof = verify(run, digest_cache=digest_cache)
+                if proof['approvalValid']:
+                    state['status'] = 'approved_local'
+                elif state['status'] == 'approved_local':
+                    state['status'] = 'approval_required'
+            elif state.get('status') == 'approved_local':
                 state['status'] = 'stale'
-                state['error'] = str(error)
-        work = p.parent/'work'
-        children = {}
-        editorial = work/'editorial/child.json'
-        if editorial.exists():
-            child = Path(read(editorial)['path'])
-            if child.is_relative_to(work) and (child/'items/campaign.json').exists():
-                item = read(child/'items/campaign.json')
-                children['editorial'] = {k: item[k] for k in ['status', 'phase_index', 'current_phase'] if k in item}
-        for stage, pattern in [('website', 'website/child-runs/*/state.json'),
-                               ('video', 'video/factory-job/.runtime/runs/*/state.json')]:
-            matches = sorted(work.glob(pattern))
-            if matches:
-                item = read(matches[-1])
-                children[stage] = {k: item[k] for k in ['status', 'phase', 'stage'] if k in item}
-        state['children'] = children
+        except FileNotFoundError:
+            continue
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+            state = {'id': rid, 'title': rid, 'status': 'stale', 'stages': [],
+                     'error': 'Campaign state or package failed verification' if public else str(error)}
+        state['children'] = child_statuses(run) if not run.is_symlink() else {}
+        if public:
+            stages = [status_fields(stage, ('id', 'status', 'durationSeconds'))
+                      for stage in state['stages'][:len(STAGES)] if isinstance(stage, dict)]
+            error = state.get('error')
+            state = {**status_fields(state, ('id', 'title', 'mode', 'status')),
+                     'error': 'Review the campaign in the local CLI for details.' if error else '',
+                     'stages': stages, 'children': state['children']}
         records.append(state)
     return records
 
@@ -462,6 +559,8 @@ def preview_path(run, relative):
 class FloorServer(ThreadingHTTPServer):
     def __init__(self, address, handler):
         self.slots = BoundedSemaphore(16)
+        self.status_lock = Lock()
+        self.digest_cache = OrderedDict()
         super().__init__(address, handler)
 
     def get_request(self):
@@ -547,7 +646,9 @@ def serve(port):
                             self.headers.get('Origin', f'http://{host}') != f'http://{host}'):
                         self.send_error(403)
                         return
-                    self.json_response(statuses())
+                    with self.server.status_lock:
+                        records = statuses(digest_cache=self.server.digest_cache, public=True)
+                    self.json_response(records)
                 elif path == '/':
                     self.file_response(ROOT/'web/index.html', False)
                 elif path.startswith('/artifact/'):
@@ -576,8 +677,7 @@ def serve(port):
         server.serve_forever()
 
 def retry_video(run):
-    with (run/'runner.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with runner_lock(run):
         state = read(run/'state.json')
         if state.get('mode') != 'live' or state.get('status') != 'blocked' or state.get('stage') != 'video' or (run/'handoffs/video.json').exists():
             raise ValueError('A new video attempt requires a blocked live video stage without a completed handoff')
@@ -592,23 +692,28 @@ def retry_video(run):
 
 
 def export_campaign(run, destination):
-    proof = verify(run)
-    destination = Path(destination).resolve()
-    if destination.exists():
-        raise ValueError('Export destination already exists')
+    destination = Path(destination).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix='.launch-export-', dir=destination.parent))
-    try:
-        for name in ['input', 'package', 'handoffs']:
-            copy_tree(run/name, staging/name)
-        for name in ['state.json', 'events.jsonl']:
-            shutil.copyfile(run/name, staging/name)
-        # Approval and private worker directories are deliberately excluded.
-        verify(staging)
-        staging.rename(destination)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
+    with runner_lock(run):
+        proof = verify(run)
+        with tempfile.TemporaryDirectory(prefix='.launch-export-', dir=destination.parent) as scratch:
+            staging = Path(scratch)
+            for name in ['input', 'package', 'handoffs']:
+                copy_tree(confined(run, name), staging/name)
+            for name in ['state.json', 'events.jsonl']:
+                copy_file(confined(run, name), staging/name)
+            if verify(staging)['packageSha256'] != proof['packageSha256']:
+                raise ValueError('Source package changed during export')
+            try:
+                destination.mkdir(mode=0o700)
+            except FileExistsError:
+                raise ValueError('Export destination already exists') from None
+            try:
+                for name in ['input', 'handoffs', 'package', 'events.jsonl', 'state.json']:
+                    (staging/name).rename(destination/name)
+            except BaseException:
+                shutil.rmtree(destination)
+                raise
     return {**proof, 'export': str(destination), 'approvalExported': False}
 
 
@@ -666,7 +771,9 @@ def main():
     elif args.command == 'verify':
         result = verify(run_path(args.run))
     elif args.command == 'approve':
-        result = approve(run_path(args.run), args.package_sha256, args.reviewer, args.video_reviewed)
+        run = run_path(args.run)
+        with runner_lock(run):
+            result = approve(run, args.package_sha256, args.reviewer, args.video_reviewed)
     else:
         run = initialize(args.brief) if args.command == 'run' else run_path(args.run)
         print('Launch run: '+run.name, flush=True)

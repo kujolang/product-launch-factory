@@ -1,4 +1,5 @@
 import json
+from collections import OrderedDict
 import os
 from pathlib import Path
 import sys
@@ -65,6 +66,30 @@ class IntegrityTests(unittest.TestCase):
                 elif mutation=='added':extra.write_text('Unreviewed')
                 else:p.unlink()
                 with self.assertRaises(ValueError):core.verify(self.run)
+    def test_preview_digest_cache_detects_same_size_edit_with_restored_mtime(self):
+        core.seal(self.run)
+        cache=OrderedDict()
+        proof=core.verify(self.run,digest_cache=cache)
+        with patch.object(core,'hash_stream',side_effect=AssertionError('already hashed')):
+            self.assertEqual(core.verify(self.run,digest_cache=cache),proof)
+        artifact=self.run/'package/article.md'
+        original=artifact.stat()
+        artifact.write_text('reviewed article')
+        os.utime(artifact,ns=(original.st_atime_ns,original.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError,'Artifact drift'):
+            core.verify(self.run,digest_cache=cache)
+
+    def test_public_status_isolates_bad_runs_and_requires_valid_approval(self):
+        core.write(self.run/'state.json',{'id':'test-run','status':'approved_local','stages':[]})
+        core.write(self.run/'approval.json',{'videoReviewed':True})
+        core.seal(self.run)
+        core.write(self.root/'bad-run/state.json','Private malformed state')
+        with patch.object(launch,'RUNS',self.root):
+            records={record['id']:record for record in launch.statuses(public=True)}
+        self.assertEqual(records['test-run']['status'],'approval_required')
+        self.assertEqual(records['bad-run']['status'],'stale')
+        self.assertNotIn('Private malformed state',json.dumps(records))
+
     def test_input_drift_invalidates_approval(self):
         h=core.seal(self.run);core.approve(self.run,h,'test reviewer',True)
         core.write(self.run/'input/brief.json',{'title':'changed'})
@@ -135,6 +160,13 @@ class IntegrityTests(unittest.TestCase):
         core.write(self.run/'handoffs/source.json',{'outputHash':'fixture'})
         h=core.seal(self.run);core.approve(self.run,h,'test reviewer',True)
         target=self.root/'docs/example-run'
+        target.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError,'already exists'):
+            launch.export_campaign(self.run,target)
+        self.assertEqual(list(target.iterdir()),[])
+        target.rmdir()
+        with launch.runner_lock(self.run), self.assertRaisesRegex(ValueError,'active runner'):
+            launch.export_campaign(self.run,target)
         launch.export_campaign(self.run,target)
         self.assertFalse((target/'approval.json').exists())
         self.assertTrue(core.verify(target)['ok'])
@@ -145,6 +177,16 @@ class IntegrityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'read-only'):launch.advance(replay)
             core.write(replay/'package/article.md','Changed')
             with self.assertRaises(ValueError):launch.import_demo()
+
+    def test_missing_next_package_input_preserves_existing_package(self):
+        original=core.seal(self.run)
+        out=self.run/'stages/package'
+        out.mkdir(parents=True)
+        with self.assertRaises(FileNotFoundError):
+            launch.package_stage(self.run,out,None)
+        self.assertEqual(core.verify(self.run)['packageSha256'],original)
+        self.assertEqual(list(out.iterdir()),[])
+        self.assertEqual(list(self.run.glob('.package-*')),[])
 
     def test_video_retry_preserves_failure_and_rejects_completed_handoff(self):
         core.write(self.run/'state.json',{'id':'test-run','mode':'live','status':'blocked','stage':'video'})
