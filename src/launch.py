@@ -14,10 +14,11 @@ import subprocess
 import sys
 import time
 import tempfile
+from threading import BoundedSemaphore
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
-from core import ROOT, RUNTIME, RUNS, FACTORIES, now, read, write, digest, identity
+from core import ROOT, RUNTIME, RUNS, FACTORIES, now, read, write, digest, identity, regular_file
 from core import confined, inventory, check_inventory, copy_file, copy_tree, validate_brief, seal, verify, approve
 
 STAGES = ['source', 'editorial', 'website', 'video', 'package']
@@ -400,77 +401,141 @@ def statuses():
     return records
 
 
+PREVIEW_FILES = {
+    'package/manifest.json', 'package/adaptations.json',
+    'package/article.md', 'package/newsletter.md', 'package/social.md',
+    'package/video/launch.mp4', 'stages/video/production/launch.mp4',
+    *(f'stages/editorial/campaign/output/{name}.md' for name in ('article', 'newsletter', 'social')),
+}
+WEBSITE_PREVIEW_ROOTS = ('package/website/', 'stages/website/inspection/candidate/')
+PREVIEW_SUFFIXES = {'.html', '.css', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.woff', '.woff2'}
+
+
+def preview_path(run, relative):
+    if relative not in PREVIEW_FILES:
+        remainder = next((relative[len(prefix):] for prefix in WEBSITE_PREVIEW_ROOTS
+                          if relative.startswith(prefix)), '')
+        if (not remainder or Path(remainder).suffix.lower() not in PREVIEW_SUFFIXES or
+                any(not part or part.startswith('.') for part in remainder.split('/'))):
+            raise ValueError('Artifact is unavailable in the preview')
+    return confined(run, relative)
+
+
+class FloorServer(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        self.slots = BoundedSemaphore(16)
+        super().__init__(address, handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(8)
+        return connection, address
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+
 def serve(port):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.headers.get('Host') not in [f'127.0.0.1:{port}', f'localhost:{port}']:
-                self.send_error(403)
-                return
-            path = unquote(urlsplit(self.path).path)
-            try:
-                artifact = False
-                if path == '/api/runs':
-                    body = json.dumps(statuses()).encode()
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json')
-                    self.send_header('Cache-Control', 'no-store')
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                if path == '/':
-                    file = ROOT/'web/index.html'
-                elif path.startswith('/artifact/'):
-                    parts = path.split('/')
-                    relative = '/'.join(parts[3:])
-                    if not relative.startswith(('package/', 'stages/', 'handoffs/', 'logs/')):
-                        raise ValueError('Private artifact')
-                    file = confined(run_path(parts[2]), relative)
-                    artifact = True
-                else:
-                    self.send_error(404)
-                    return
-                size = file.stat().st_size
-                start, end, code = 0, size-1, 200
-                if self.headers.get('Range'):
-                    match = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers['Range'])
-                    if not match:
-                        self.send_error(416)
+        def headers_for(self, status, media_type, size):
+            self.send_response(status)
+            self.send_header('Content-Type', media_type)
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+
+        def json_response(self, value):
+            body = json.dumps(value).encode('utf-8')
+            self.headers_for(200, 'application/json', len(body))
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def file_response(self, file, artifact):
+            with regular_file(file) as (stream, info):
+                size = info.st_size
+                start, end, status = 0, size-1, 200
+                requested = self.headers.get('Range')
+                if requested:
+                    match = re.fullmatch(r'bytes=([0-9]{1,12})-([0-9]{0,12})', requested)
+                    if match:
+                        start = int(match[1])
+                        end = min(int(match[2]) if match[2] else end, end)
+                    if not match or start > end:
+                        self.send_response(416)
+                        self.send_header('Content-Range', f'bytes */{size}')
+                        self.send_header('Content-Length', '0')
+                        self.end_headers()
                         return
-                    start = int(match[1])
-                    end = min(int(match[2]) if match[2] else end, end)
-                    if start > end:
-                        self.send_error(416)
-                        return
-                    code = 206
-                self.send_response(code)
-                self.send_header('Content-Type', mimetypes.guess_type(file)[0] or 'application/octet-stream')
-                self.send_header('Content-Length', str(end-start+1))
+                    status = 206
+                self.headers_for(status, mimetypes.guess_type(file)[0] or 'application/octet-stream', end-start+1)
                 self.send_header('Accept-Ranges', 'bytes')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('X-Content-Type-Options', 'nosniff')
-                if code == 206:
+                if status == 206:
                     self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
                 if artifact:
                     self.send_header('Content-Security-Policy', ARTIFACT_CSP)
                 self.end_headers()
-                with file.open('rb') as stream:
-                    stream.seek(start)
-                    remaining = end-start+1
-                    while remaining:
-                        chunk = stream.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
-            except (ValueError, OSError, KeyError, IndexError):
+                stream.seek(start)
+                remaining = end-start+1
+                while remaining:
+                    chunk = stream.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+
+        def do_GET(self):
+            host = self.headers.get('Host')
+            if self.headers.get_all('Host') != [host] or host not in [f'127.0.0.1:{port}', f'localhost:{port}']:
+                self.send_error(403)
+                return
+            try:
+                path = unquote(urlsplit(self.path).path)
+                if path == '/api/runs':
+                    if (self.headers.get('Sec-Fetch-Site') == 'cross-site' or
+                            self.headers.get('Origin', f'http://{host}') != f'http://{host}'):
+                        self.send_error(403)
+                        return
+                    self.json_response(statuses())
+                elif path == '/':
+                    self.file_response(ROOT/'web/index.html', False)
+                elif path.startswith('/artifact/'):
+                    parts = path.split('/')
+                    run = run_path(parts[2])
+                    relative = '/'.join(parts[3:])
+                    if relative in {f'handoffs/{name}.json' for name in STAGES}:
+                        receipt = read(confined(run, relative))
+                        summary = {key: receipt[key] for key in ('inputHash', 'outputHash', 'next', 'finishedAt')}
+                        summary['fileCount'] = len(receipt['files'])
+                        self.json_response(summary)
+                    else:
+                        self.file_response(preview_path(run, relative), True)
+                else:
+                    self.send_error(404)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except (ValueError, OSError, KeyError, IndexError, TypeError):
                 self.send_error(404)
 
         def log_message(self, *_):
             pass
 
     print(f'Product Launch Factory: http://127.0.0.1:{port}', flush=True)
-    ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
-
+    with FloorServer(('127.0.0.1', port), Handler) as server:
+        server.serve_forever()
 
 def retry_video(run):
     with (run/'runner.lock').open('a') as lock:
