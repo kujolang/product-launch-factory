@@ -120,6 +120,41 @@ class IntegrityTests(unittest.TestCase):
             result=launch.advance(self.run)
             self.assertIn('Artifact drift',result['error'])
             self.assertEqual(calls,['source'])
+    def test_resume_verifies_the_package_once_before_reporting_reuse(self):
+        core.write(self.run/'state.json',{'id':'test-run','stages':[]})
+        core.write(self.run/'input/brief.json',{'title':'test','video':{}})
+        core.write(self.run/'input/factories.json',{'repositories':{}})
+        inputs=core.inventory(self.run/'input')
+        core.write(self.run/'input-seal.json',inputs)
+        checksum=core.seal(self.run)
+        dependencies={}
+        for stage in launch.STAGES:
+            core.write(self.run/'stages'/stage/'receipt.json',{'ok':True})
+            files=core.inventory(self.run/'stages'/stage)
+            output_hash=core.identity(files)
+            core.write(self.run/'handoffs'/f'{stage}.json',{
+                'schema':'kujo.product-launch.handoff/v1','stage':stage,'factoryRevisions':{},
+                'inputHash':core.identity({'input':inputs,'dependencies':dependencies,'narration':{} if stage in ('video','package') else None}),
+                'outputHash':output_hash,'files':files,
+            })
+            dependencies[stage]=output_hash
+
+        with patch.object(launch,'verify',wraps=core.verify) as verify, patch.object(launch,'doctor') as doctor:
+            result=launch.advance(self.run)
+            self.assertEqual(result['status'],'approval_required',result.get('error'))
+            self.assertEqual(result['packageSha256'],checksum)
+            verify.assert_called_once_with(self.run)
+            doctor.assert_not_called()
+
+        journal=self.run/'events.jsonl'
+        before=journal.read_text().count('"stage": "package", "status": "reused"')
+        self.assertEqual(before,1)
+        core.write(self.run/'package/article.md','Unreviewed replacement')
+        result=launch.advance(self.run)
+        self.assertEqual(result['status'],'blocked')
+        self.assertIn('Artifact drift',result['error'])
+        self.assertEqual(journal.read_text().count('"stage": "package", "status": "reused"'),before)
+
     def test_child_receipts_are_confined_to_their_workspaces(self):
         work=self.run/'work'
         child=work/'child-runs/child-01'

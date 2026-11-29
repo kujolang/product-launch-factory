@@ -386,6 +386,7 @@ def advance(run):
         state['status'] = 'running'
         write(run/'state.json', state)
         stage_functions = [source_stage, editorial_stage, website_stage, video_stage, package_stage]
+        package_reused = False
         try:
             for index, (name, operation) in enumerate(zip(STAGES, stage_functions)):
                 deps = {s: read(run/'handoffs'/f'{s}.json')['outputHash'] for s in STAGES[:index]}
@@ -404,8 +405,9 @@ def advance(run):
                         raise ValueError('Handoff input changed; start a new launch version')
                     check_inventory(output, prior['files'])
                     if name == 'package':
-                        verify(run)
-                    event(run, name, 'reused', 'Exact prior handoff verified; no repeated provider calls')
+                        package_reused = True
+                    else:
+                        event(run, name, 'reused', 'Exact prior handoff verified; no repeated provider calls')
                     continue
                 if not dependencies_checked:
                     if read(ROOT/'sources.lock.json')['repositories'] != repositories:
@@ -441,8 +443,10 @@ def advance(run):
                 stage.update(status='completed', durationSeconds=round(time.monotonic()-started, 3), finishedAt=now())
                 write(run/'state.json', state)
                 event(run, name, 'completed', 'Exact output inventory sealed for the next factory')
-            state['status'] = 'approval_required'
             state['packageSha256'] = verify(run)['packageSha256']
+            if package_reused:
+                event(run, 'package', 'reused', 'Exact prior handoff verified; no repeated provider calls')
+            state['status'] = 'approval_required'
             state.pop('error', None)
         except Exception as error:
             state['status'] = 'blocked'
