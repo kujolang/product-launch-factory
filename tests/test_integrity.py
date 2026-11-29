@@ -236,6 +236,34 @@ class IntegrityTests(unittest.TestCase):
             core.write(replay/'package/article.md','Changed')
             with self.assertRaises(ValueError):launch.import_demo()
 
+    def test_package_seals_copy_inventory_and_rechecks_private_bytes(self):
+        editorial=self.run/'stages/editorial/campaign'
+        for name in ['article.md','newsletter.md','social.md','article.json','adaptations.json']:
+            core.write(editorial/'output'/name,name)
+        core.write(editorial/'phases/evidence-dossier.json',{'result':{}})
+        core.write(editorial/'proposals/receipt.json',{})
+        core.write(self.run/'stages/website/inspection/candidate/index.html','<p>site</p>')
+        core.write(self.run/'stages/website/inspection/evidence/check.json',{})
+        core.write(self.run/'stages/video/production/launch.mp4','video fixture')
+        core.write(self.run/'handoffs/source.json',{})
+        out=self.run/'stages/package'
+        out.mkdir(parents=True)
+
+        proof=launch.package_stage(self.run,out,None)
+        self.assertEqual(proof['packageSha256'],core.seal(self.run))
+        self.assertEqual(core.verify(self.run),proof)
+        seal=core.write_package_manifest
+
+        def altered(run,package,files):
+            result=seal(run,package,files)
+            core.write(package/'video/launch.mp4','changed after copying')
+            return result
+
+        with patch.object(launch,'write_package_manifest',side_effect=altered):
+            with self.assertRaisesRegex(ValueError,'Artifact drift: video/launch.mp4'):
+                launch.package_stage(self.run,out,None)
+        self.assertEqual(core.verify(self.run),proof)
+
     def test_missing_next_package_input_preserves_existing_package(self):
         original=core.seal(self.run)
         out=self.run/'stages/package'

@@ -23,7 +23,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 from core import ROOT, RUNTIME, RUNS, FACTORIES, now, read, write, digest, identity, regular_file, read_bytes
-from core import confined, inventory, check_inventory, copy_file, copy_tree, validate_brief, seal, verify, approve
+from core import confined, inventory, check_inventory, copy_file, copy_tree, validate_brief, write_package_manifest, verify, approve
 
 STAGES = ['source', 'editorial', 'website', 'video', 'package']
 NAMES = {'source': 'Source evidence', 'editorial': 'Publishing House',
@@ -316,8 +316,9 @@ def package_stage(run, out, lock_fd):
     with tempfile.TemporaryDirectory(prefix='.package-', dir=run) as scratch:
         candidate = Path(scratch)/'package'
         candidate.mkdir()
+        files = {}
         for name in ['article.md', 'newsletter.md', 'social.md', 'article.json', 'adaptations.json']:
-            copy_file(confined(run, 'stages/editorial/campaign/output/'+name), candidate/name)
+            files[name] = copy_file(confined(run, 'stages/editorial/campaign/output/'+name), candidate/name)
         write(candidate/'evidence.json', read(confined(run, 'stages/editorial/campaign/phases/evidence-dossier.json'))['result'])
         for source, target in [
             ('stages/website/inspection/candidate', 'website'),
@@ -327,9 +328,13 @@ def package_stage(run, out, lock_fd):
             ('stages/website/inspection/evidence', 'website-checks'),
             ('stages/editorial/campaign/proposals', 'editorial-proposals'),
         ]:
-            copy_tree(confined(run, source), candidate/target)
+            copied = copy_tree(confined(run, source), candidate/target)
+            files.update((target+'/'+name, checksum) for name, checksum in copied.items())
         write(candidate/'README.md', '# Launch review package\n\nReview the article, newsletter, three social posts, website and video. Handoffs and source evidence identify the exact inputs. Video listening and human editorial review remain required. Nothing has been deployed.\n')
-        checksum = seal(run, package=candidate)
+        for name in ['evidence.json', 'README.md']:
+            files[name] = digest(candidate/name)
+        files = dict(sorted(files.items(), key=lambda entry: entry[0].split('/')))
+        checksum = write_package_manifest(run, candidate, files)
         proof = verify(run, package=candidate)
         if proof['packageSha256'] != checksum:
             raise ValueError('Candidate manifest changed before package publication')

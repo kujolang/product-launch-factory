@@ -284,6 +284,11 @@ def seal(run, *, package=None):
     run = Path(run)
     package = run/'package' if package is None else Path(package)
     files = inventory(package, ['manifest.json'])
+    return write_package_manifest(run, package, files)
+
+
+def write_package_manifest(run, package, files):
+    """Write a manifest from an inventory that the publisher will verify independently."""
     if not files:
         raise ValueError('Cannot seal an empty launch')
     manifest = {'schema': 'kujo.product-launch.package/v1', 'run': run.name,
