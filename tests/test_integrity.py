@@ -236,6 +236,31 @@ class IntegrityTests(unittest.TestCase):
             core.write(replay/'package/article.md','Changed')
             with self.assertRaises(ValueError):launch.import_demo()
 
+    def test_demo_rejects_a_resealed_replacement(self):
+        core.write(self.run/'state.json',{'id':'test-run','mode':'live','stages':[]})
+        core.seal(self.run)
+        target=self.root/'docs/example-run'
+        core.copy_tree(self.run,target)
+        with patch.object(launch,'ROOT',self.root),patch.object(launch,'RUNS',self.root/'recorded'):
+            launch.import_demo()
+            replay=self.root/'recorded/test-run'
+            core.write(replay/'package/article.md','Different output')
+            self.assertTrue(core.seal(replay))
+            with self.assertRaisesRegex(ValueError,'Existing run differs from recorded example'):
+                launch.import_demo()
+            self.assertEqual((replay/'package/article.md').read_text(),'Different output')
+
+    def test_recorded_runs_cannot_carry_approval(self):
+        state=self.run/'state.json'
+        live={'id':'test-run','mode':'live','stages':[]}
+        core.write(state,live)
+        checksum=core.seal(self.run)
+        self.assertTrue(core.approve(self.run,checksum,'Reviewer',True)['approvalValid'])
+        core.write(state,{**live,'mode':'recorded','recordedExample':True})
+        self.assertFalse(core.verify(self.run)['approvalValid'])
+        with self.assertRaisesRegex(ValueError,'Recorded campaigns are read-only'):
+            core.approve(self.run,checksum,'Reviewer',True)
+
     def test_package_seals_copy_inventory_and_rechecks_private_bytes(self):
         editorial=self.run/'stages/editorial/campaign'
         for name in ['article.md','newsletter.md','social.md','article.json','adaptations.json']:

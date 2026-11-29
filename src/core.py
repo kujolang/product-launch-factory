@@ -304,14 +304,16 @@ def verify(run, *, digest_cache=None, package=None):
     package = run/'package' if package is None else Path(package)
     encoded = read_bytes(package/'manifest.json', MAX_JSON_BYTES)
     m = json.loads(encoded)
-    expected_id = read(run/'state.json')['id'] if (run/'state.json').exists() else run.name
+    state = read(run/'state.json') if (run/'state.json').exists() else None
+    expected_id = state['id'] if state is not None else run.name
     if m.get('schema') != 'kujo.product-launch.package/v1' or m.get('run') != expected_id:
         raise ValueError('Invalid launch package identity')
     check_inventory(package, m['files'], ['manifest.json'], digest_cache=digest_cache)
     if identity(inventory(run/'input', digest_cache=digest_cache)) != m['inputHash']:
         raise ValueError('Captured inputs changed; approval is invalid')
     checksum = hashlib.sha256(encoded).hexdigest()
-    approval = read(run/'approval.json') if (run/'approval.json').exists() else None
+    recorded = state is not None and state.get('mode') == 'recorded'
+    approval = read(run/'approval.json') if not recorded and (run/'approval.json').exists() else None
     approved = bool(isinstance(approval, dict) and
                     approval.get('schema') == 'kujo.product-launch.approval/v1' and
                     approval.get('scope') == 'local-launch-package-only' and
@@ -323,6 +325,10 @@ def verify(run, *, digest_cache=None, package=None):
 
 
 def approve(run, expected, reviewer, video_reviewed):
+    run = Path(run)
+    state = run/'state.json'
+    if state.exists() and read(state).get('mode') == 'recorded':
+        raise ValueError('Recorded campaigns are read-only')
     if not reviewer.strip() or len(reviewer)>200 or not video_reviewed:
         raise ValueError('Explicit reviewer and full video review acknowledgment required')
     result = verify(run)

@@ -731,17 +731,32 @@ def export_campaign(run, destination):
 def import_demo():
     source = ROOT/'docs/example-run'
     state = read(source/'state.json')
-    verify(source)
+    expected = verify(source)['packageSha256']
     target = run_path(state['id'])
     if target.exists():
         if read(target/'state.json').get('mode') != 'recorded':
             raise ValueError('A live campaign already uses this ID; refusing to replace it')
-        verify(target)
+        if verify(target)['packageSha256'] != expected:
+            raise ValueError('Existing run differs from recorded example')
     else:
-        copy_tree(source, target)
-        state['mode'] = 'recorded'
-        state['recordedExample'] = True
-        write(target/'state.json', state)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.recorded-', dir=target.parent) as scratch:
+            staging = Path(scratch)/'campaign'
+            copy_tree(source, staging)
+            if verify(staging)['packageSha256'] != expected:
+                raise ValueError('Recorded example changed during import')
+            state['mode'] = 'recorded'
+            state['recordedExample'] = True
+            write(staging/'state.json', state)
+            target.mkdir(mode=0o700)
+            try:
+                for entry in staging.iterdir():
+                    if entry.name != 'state.json':
+                        entry.rename(target/entry.name)
+                (staging/'state.json').rename(target/'state.json')
+            except BaseException:
+                shutil.rmtree(target)
+                raise
     return {'ok': True, 'run': state['id'], 'mode': 'recorded', 'providerCalls': 0}
 
 

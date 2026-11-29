@@ -58,6 +58,8 @@ npm run factory -- approve RUN_ID --package-sha256 EXACT_HASH --reviewer 'YOUR N
 
 This records local approval only. Changed, added or deleted package files invalidate the reviewed version. Deployment requires a separate workflow and explicit permission.
 
+Recorded examples are read-only. Re-import verifies the packaged example identity, and recorded campaigns are ineligible for local approval.
+
 ## Share a recorded campaign
 
 After verification, export the review package without private worker homes or login files:
