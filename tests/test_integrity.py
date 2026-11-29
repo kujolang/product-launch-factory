@@ -200,6 +200,18 @@ class IntegrityTests(unittest.TestCase):
             auth.assert_not_called()
             self.assertFalse((self.run/'stages/source').exists())
 
+    def test_known_export_collision_skips_source_verification(self):
+        occupied=core.write(self.root/'occupied','existing artifact')
+        dangling=self.root/'dangling'
+        dangling.symlink_to(self.root/'missing')
+        with patch.object(launch,'verify',side_effect=AssertionError('must not read the package')):
+            for target in [occupied,dangling]:
+                with self.subTest(target=target.name), self.assertRaisesRegex(ValueError,'destination already exists'):
+                    launch.export_campaign(self.run,target)
+        self.assertEqual(occupied.read_text(),'existing artifact')
+        self.assertTrue(dangling.is_symlink())
+        self.assertEqual(list(self.root.glob('.launch-export-*')),[])
+
     def test_export_and_recorded_import_preserve_integrity_without_approval(self):
         core.write(self.run/'state.json',{'id':'test-run','mode':'live','stages':[]})
         core.write(self.run/'events.jsonl','')

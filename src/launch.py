@@ -699,6 +699,8 @@ def export_campaign(run, destination):
     destination = Path(destination).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with runner_lock(run):
+        if os.path.lexists(destination):
+            raise ValueError('Export destination already exists')
         proof = verify(run)
         with tempfile.TemporaryDirectory(prefix='.launch-export-', dir=destination.parent) as scratch:
             staging = Path(scratch)
