@@ -51,9 +51,9 @@ def check_file_stamp(source, info, path, parent_fd=None):
 
 def read_bytes(path, maximum):
     with regular_file(path, maximum) as (source, info):
-        contents = source.read(maximum + 1)
-        if len(contents) > maximum:
-            raise ValueError('File exceeds byte limit')
+        contents = source.read(info.st_size + 1)
+        if len(contents) != info.st_size:
+            raise ValueError('File changed during inspection')
         check_file_stamp(source, info, path)
     return contents
 
@@ -181,7 +181,9 @@ def inventory(root, exclude=(), *, destination=None, digest_cache=None):
         walk(directory, '', 0)
     finally:
         os.close(directory)
-    return dict(sorted(result.items(), key=lambda item: Path(item[0])))
+    # These are POSIX relative paths assembled from directory entries. Comparing
+    # their components preserves pathlib ordering without constructing a Path per file.
+    return dict(sorted(result.items(), key=lambda item: item[0].split('/')))
 
 def check_inventory(root, expected, exclude=(), *, digest_cache=None):
     actual = inventory(root, exclude, digest_cache=digest_cache)

@@ -36,6 +36,17 @@ class IntegrityTests(unittest.TestCase):
             core.read_bytes(source,4)
         self.assertEqual(core.digest(source), core.copy_file(source,self.root/'copy'))
 
+    def test_inventory_keeps_path_component_order_and_exact_json_bounds(self):
+        for name in ['a-z.txt','a/z.txt','a/a.txt','a_.txt','ä.txt']:
+            core.write(self.root/'tree'/name,name)
+        entries=core.inventory(self.root/'tree')
+        self.assertEqual(list(entries),sorted(entries,key=Path))
+        sample=self.root/'tiny.json'
+        sample.write_bytes(b'{}')
+        self.assertEqual(core.read_bytes(sample,2),b'{}')
+        with self.assertRaisesRegex(ValueError,'byte limit'):
+            core.read_bytes(sample,1)
+
     def test_inventory_rejects_special_files_and_limits_entries(self):
         pipe=self.run/'package/pipe'
         os.mkfifo(pipe)
