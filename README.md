@@ -1,6 +1,6 @@
 # Kujo Product Launch Factory
 
-[![Version](https://img.shields.io/badge/version-0.1.0-black)](package.json)
+[![Version](https://img.shields.io/badge/version-0.1.1-black)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 [![Verify](https://img.shields.io/github/actions/workflow/status/kujolang/product-launch-factory/verify.yml?label=verify&color=333333)](https://github.com/kujolang/product-launch-factory/actions)
 [![built with Kujo](https://img.shields.io/badge/built%20with-Kujo-white.svg)](https://github.com/kujolang/kujo)
